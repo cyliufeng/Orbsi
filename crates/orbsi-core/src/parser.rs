@@ -214,9 +214,10 @@ pub fn build_runtime_config(
     // DNS policy:
     // - override_dns == true: inject Orbsi's encrypted DoH redir-host DNS (zero Fake-IP NXDOMAIN,
     //   domestic DoH for direct/CN + proxied TCP DNS for overseas).
-    // - override_dns == false (DEFAULT): preserve imported YAML's own `dns:` verbatim (aligning
-    //   `dns.ipv6`). When the YAML omits `dns:` entirely (common on airport configs) and TUN is
-    //   enabled, inject Orbsi's rock-solid redir-host DNS with domestic UDP + proxied TCP DNS.
+    // - override_dns == false (DEFAULT): preserve imported YAML's upstream DNS choices (aligning
+    //   `dns.ipv6`). TUN must own DNS handling for dns-hijack, so force it enabled and remove a
+    //   subscription's local `listen` socket, which can collide with another core/process.
+    //   When the YAML omits `dns:` entirely and TUN is enabled, inject Orbsi's stable defaults.
     if opts.override_dns {
         map.insert(
             Value::String("dns".into()),
@@ -229,6 +230,15 @@ pub fn build_runtime_config(
             Value::String("dns".into()),
             build_stable_redir_dns(opts.ipv6, false),
         );
+    }
+
+    if opts.tun_enable {
+        if let Some(Value::Mapping(dns_map)) = map.get_mut(Value::String("dns".into())) {
+            // TUN hijacks system DNS packets directly. A local listener configured by a
+            // subscription is unnecessary here and may fail to bind (for example, port 1053).
+            dns_map.remove(Value::String("listen".into()));
+            dns_map.insert(Value::String("enable".into()), Value::Bool(true));
+        }
     }
 
     // Pure TUN Virtual NIC block (Mihomo v1.19.34 anti-freeze Windows defaults)
@@ -1350,7 +1360,8 @@ mod tests {
 
     const SAMPLE_YAML: &str = r#"
 dns:
-  enable: true
+  enable: false
+  listen: 127.0.0.1:1053
   nameserver:
     - 8.8.8.8
 proxies:
@@ -1402,9 +1413,11 @@ rules:
         assert_eq!(parsed["mixed-port"].as_u64(), Some(0));
         assert_eq!(parsed["tun"]["enable"].as_bool(), Some(true));
         assert_eq!(parsed["tun"]["device"].as_str(), Some("Orbsi"));
+        assert_eq!(parsed["dns"]["enable"].as_bool(), Some(true));
         // DNS preserved from user YAML (8.8.8.8 still present, NOT overwritten with alidns)
         let ns = parsed["dns"]["nameserver"][0].as_str();
         assert_eq!(ns, Some("8.8.8.8"));
+        assert!(parsed["dns"]["listen"].is_null());
         // Selected node promoted to index 0
         assert_eq!(
             parsed["proxy-groups"][0]["proxies"][0].as_str(),

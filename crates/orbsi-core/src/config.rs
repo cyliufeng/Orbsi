@@ -101,6 +101,9 @@ pub struct AppSettings {
     /// Whether Orbsi registers a per-user Windows startup entry that launches silently to the tray.
     #[serde(default)]
     pub startup_silent: bool,
+    /// Whether background startup should restore the last active proxy connection.
+    #[serde(default)]
+    pub connect_on_startup: bool,
     #[serde(default)]
     pub active_profile_id: Option<String>,
     #[serde(default)]
@@ -125,6 +128,7 @@ impl Default for AppSettings {
             onboarding_done: false,
             auto_check_updates: true,
             startup_silent: false,
+            connect_on_startup: false,
             active_profile_id: None,
             selected_node: None,
         }

@@ -350,9 +350,25 @@ impl ProxyEngine {
 
         // Explicitly apply selected node (both primary_group and built-in GLOBAL) & mode
         if let Some(node) = settings.selected_node.as_deref() {
-            let _ = self.select_node(node).await;
+            if let Err(err) = self.select_node(node).await {
+                self.stop_tun().await;
+                let tail = read_log_tail(&launch_log_path, 8);
+                return Err(if tail.is_empty() {
+                    err
+                } else {
+                    format!("{err}\n内核日志: {tail}")
+                });
+            }
         }
-        let _ = self.set_mode(settings.mode).await;
+        if let Err(err) = self.set_mode(settings.mode).await {
+            self.stop_tun().await;
+            let tail = read_log_tail(&launch_log_path, 8);
+            return Err(if tail.is_empty() {
+                err
+            } else {
+                format!("{err}\n内核日志: {tail}")
+            });
+        }
         // Flush Windows resolver cache so pre-TUN DNS entries don't linger
         flush_windows_dns_cache();
 
@@ -477,14 +493,21 @@ impl ProxyEngine {
 
         // Keep Mihomo's built-in `GLOBAL` selector aligned so Global mode uses the exact chosen node
         let global_url = format!("http://{}/proxies/GLOBAL", sess.controller_addr);
-        let _ = self
+        let global_resp = self
             .http
             .put(&global_url)
             .bearer_auth(&sess.controller_secret)
             .json(&serde_json::json!({ "name": node_name }))
             .timeout(Duration::from_millis(1200))
             .send()
-            .await;
+            .await
+            .map_err(|e| format!("同步全局节点失败: {e}"))?;
+        if !global_resp.status().is_success() {
+            return Err(format!(
+                "内核同步全局节点失败 (HTTP {})",
+                global_resp.status()
+            ));
+        }
 
         // Close stale proxied connections (leaving DIRECT domestic connections intact) so tabs
         // immediately transition off a dead/slow node, and refresh any 0-rule remote rulesets.

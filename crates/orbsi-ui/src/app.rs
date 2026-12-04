@@ -386,10 +386,16 @@ impl OrbsiApp {
         let paths = AppPaths::default_app().expect("init Orbsi AppPaths");
         let engine = ProxyEngine::new(paths.clone());
         let mut settings = paths.load_settings();
+        let background_startup = std::env::args()
+            .any(|a| a.eq_ignore_ascii_case(BACKGROUND_STARTUP_ARG));
         let profiles = paths.load_profiles();
         let (active_raw_yaml, nodes) =
             load_active_profile_state(&paths, &profiles, &mut settings);
         let _ = paths.save_settings(&settings);
+        let restore_connection = background_startup
+            && settings.startup_silent
+            && settings.connect_on_startup
+            && active_raw_yaml.is_some();
 
         let core_version_label = locate_and_verify_core(&paths)
             .map(|c| format!("Mihomo {}", c.version))
@@ -476,7 +482,11 @@ impl OrbsiApp {
             view_menu_hovered: false,
             view_menu_hover_gen: 0,
             view_menu_t: 0.0,
-            conn: ConnState::Disconnected,
+            conn: if restore_connection {
+                ConnState::Connecting
+            } else {
+                ConnState::Disconnected
+            },
             connect_gen: 0,
             conn_morph_t: 0.0,
             mode_pill_t: init_mode_t,
@@ -547,12 +557,27 @@ impl OrbsiApp {
         };
         app.sync_tray();
 
-        let cleanup_task = Task::perform(
-            async move {
-                engine.cleanup_orphan_helper_core().await;
-            },
-            |_| Message::Noop,
-        );
+        let cleanup_task = if restore_connection {
+            let raw_yaml = app.active_raw_yaml.clone().expect("checked above");
+            let settings = app.settings.clone();
+            Task::perform(
+                async move {
+                    engine.cleanup_orphan_helper_core().await;
+                    engine
+                        .start_tun(&raw_yaml, &settings)
+                        .await
+                        .map(|s| s.core_version)
+                },
+                move |result| Message::ConnectDone { gen_id: 0, result },
+            )
+        } else {
+            Task::perform(
+                async move {
+                    engine.cleanup_orphan_helper_core().await;
+                },
+                |_| Message::Noop,
+            )
+        };
 
         let startup_task = if auto_updates {
             let delay = if std::env::var_os("ORBSI_UPDATE_FEED").is_some() {
@@ -1422,6 +1447,8 @@ impl OrbsiApp {
                 )
             }
             Message::ForceQuit => {
+                self.settings.connect_on_startup = false;
+                self.save_settings_quiet();
                 let engine = self.engine.clone();
                 Task::perform(
                     async move {
@@ -1618,6 +1645,8 @@ impl OrbsiApp {
                         self.core_version_label = format!("Mihomo {ver}");
                         self.helper_state = query_helper_state();
                         self.conn = ConnState::Connected { core_version: ver };
+                        self.settings.connect_on_startup = true;
+                        self.save_settings_quiet();
                         self.banner_msg = None;
                         self.traffic_miss_count = 0;
                         self.anim_last_tick = Instant::now();
@@ -2715,6 +2744,8 @@ impl OrbsiApp {
     fn start_disconnect(&mut self) -> Task<Message> {
         self.connect_gen = self.connect_gen.wrapping_add(1);
         self.conn = ConnState::Disconnected;
+        self.settings.connect_on_startup = false;
+        self.save_settings_quiet();
         self.speed_down_bps = 0;
         self.speed_up_bps = 0;
         for v in self.speed_history.iter_mut() {
