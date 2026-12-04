@@ -66,6 +66,7 @@ use crate::window_win;
 
 pub const MAIN_WINDOW_TITLE: &str = "Orbsi";
 pub const MINI_WINDOW_TITLE: &str = "Orbsi · 网速";
+pub const BACKGROUND_STARTUP_ARG: &str = "--background";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SITE_URL: &str = "https://github.com/LingCore/Orbsi";
 
@@ -240,6 +241,7 @@ pub enum Message {
     OpenDisclaimerPreview,
     CloseDisclaimerPreview,
     ToggleAutoCheckUpdates,
+    ToggleStartupSilent,
     TitleToolsHoverChanged(bool),
     TitleToolsHoverGraceTick(u64),
     ToggleTitleTools,
@@ -311,6 +313,7 @@ pub struct OrbsiApp {
     toggle_dns_t: f32,
     toggle_ipv6_t: f32,
     toggle_auto_update_t: f32,
+    toggle_startup_t: f32,
     testing_delays: bool,
     importing_busy: bool,
     helper_busy: bool,
@@ -431,6 +434,9 @@ impl OrbsiApp {
             resizable: false,
             decorations: false,
             transparent: false,
+            visible: !std::env::args().any(|a| {
+                a.eq_ignore_ascii_case(BACKGROUND_STARTUP_ARG)
+            }),
             exit_on_close_request: false,
             icon: None,
             ..window::Settings::default()
@@ -449,6 +455,7 @@ impl OrbsiApp {
         let init_dns_t = if settings.override_dns { 1.0 } else { 0.0 };
         let init_ipv6_t = if settings.ipv6 { 1.0 } else { 0.0 };
         let init_auto_update_t = if settings.auto_check_updates { 1.0 } else { 0.0 };
+        let init_startup_t = if settings.startup_silent { 1.0 } else { 0.0 };
 
         let app = Self {
             paths,
@@ -479,6 +486,7 @@ impl OrbsiApp {
             toggle_dns_t: init_dns_t,
             toggle_ipv6_t: init_ipv6_t,
             toggle_auto_update_t: init_auto_update_t,
+            toggle_startup_t: init_startup_t,
             testing_delays: false,
             importing_busy: false,
             helper_busy: false,
@@ -987,6 +995,11 @@ impl OrbsiApp {
         } else {
             0.0_f32
         };
+        let startup_target = if self.settings.startup_silent {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
         let finite_ui_animating = (self.title_tools_open && self.title_tools_t < 1.0)
             || (!self.title_tools_open && self.title_tools_t > 0.0)
             || (self.view_menu_open && self.view_menu_t < 1.0)
@@ -996,7 +1009,8 @@ impl OrbsiApp {
             || (rules_target - self.toggle_rules_t).abs() > 0.0
             || (dns_target - self.toggle_dns_t).abs() > 0.0
             || (ipv6_target - self.toggle_ipv6_t).abs() > 0.0
-            || (auto_upd_target - self.toggle_auto_update_t).abs() > 0.0;
+            || (auto_upd_target - self.toggle_auto_update_t).abs() > 0.0
+            || (startup_target - self.toggle_startup_t).abs() > 0.0;
         let continuous_animating = self.window_focused
             && (self.is_connected()
                 || self.is_connecting()
@@ -2103,6 +2117,31 @@ impl OrbsiApp {
                 self.save_settings_quiet();
                 Task::none()
             }
+            Message::ToggleStartupSilent => {
+                let enabled = !self.settings.startup_silent;
+                #[cfg(windows)]
+                match window_win::set_startup_silent(enabled) {
+                    Ok(()) => {
+                        self.settings.startup_silent = enabled;
+                        self.anim_last_tick = Instant::now();
+                        self.save_settings_quiet();
+                        self.banner_msg = Some((
+                            false,
+                            if enabled {
+                                "已启用开机后台静默启动".to_string()
+                            } else {
+                                "已关闭开机后台静默启动".to_string()
+                            },
+                        ));
+                    }
+                    Err(err) => self.banner_msg = Some((true, err)),
+                }
+                #[cfg(not(windows))]
+                {
+                    self.banner_msg = Some((true, "开机后台静默启动仅支持 Windows".to_string()));
+                }
+                Task::none()
+            }
             Message::TitleToolsHoverChanged(hovered) => {
                 if self.tutorial_step.is_some() && hovered {
                     return Task::none();
@@ -2513,10 +2552,12 @@ impl OrbsiApp {
                 let dns_target = if self.settings.override_dns { 1.0 } else { 0.0 };
                 let ipv6_target = if self.settings.ipv6 { 1.0 } else { 0.0 };
                 let auto_upd_target = if self.settings.auto_check_updates { 1.0 } else { 0.0 };
+                let startup_target = if self.settings.startup_silent { 1.0 } else { 0.0 };
                 step_exp_toward(&mut self.toggle_rules_t, rules_target, 22.0, dt);
                 step_exp_toward(&mut self.toggle_dns_t, dns_target, 22.0, dt);
                 step_exp_toward(&mut self.toggle_ipv6_t, ipv6_target, 22.0, dt);
                 step_exp_toward(&mut self.toggle_auto_update_t, auto_upd_target, 22.0, dt);
+                step_exp_toward(&mut self.toggle_startup_t, startup_target, 22.0, dt);
 
                 Task::none()
             }
@@ -5368,6 +5409,21 @@ impl OrbsiApp {
             pal,
             eff,
             Message::ToggleAutoCheckUpdates,
+        ));
+
+        body = body.push(toggle_card(
+            if self.settings.startup_silent {
+                PhosphorIcon::PlugsConnectedFill
+            } else {
+                PhosphorIcon::PlugsConnectedDuotone
+            },
+            "开机后台静默启动",
+            "登录 Windows 后在后台启动 Orbsi，可从系统托盘打开",
+            self.settings.startup_silent,
+            self.toggle_startup_t,
+            pal,
+            eff,
+            Message::ToggleStartupSilent,
         ));
 
         // 5. TUN Helper Service Card

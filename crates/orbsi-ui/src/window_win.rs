@@ -32,6 +32,33 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::window_plan::MonitorMetrics;
 
+/// Registers Orbsi in the current user's Windows startup list. The command uses a dedicated
+/// argument so the normal UI stays hidden and the app remains available from the tray.
+#[cfg(windows)]
+pub fn set_startup_silent(enabled: bool) -> Result<(), String> {
+    use std::io::ErrorKind;
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let run = hkcu
+        .create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
+        .map_err(|e| format!("打开 Windows 启动项失败: {e}"))?
+        .0;
+
+    if enabled {
+        let exe = std::env::current_exe().map_err(|e| format!("定位 Orbsi 程序失败: {e}"))?;
+        let command = format!("\"{}\" --background", exe.display());
+        run.set_value("Orbsi", &command)
+            .map_err(|e| format!("写入 Windows 启动项失败: {e}"))?;
+    } else if let Err(err) = run.delete_value("Orbsi") {
+        if err.kind() != ErrorKind::NotFound {
+            return Err(format!("移除 Windows 启动项失败: {err}"));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 pub fn enable_per_monitor_dpi_awareness() {
     unsafe {
@@ -811,7 +838,11 @@ pub fn wait_for_quit_event_blocking() -> bool {
 }
 
 #[cfg(windows)]
-pub fn acquire_single_instance(main_title: &str, mini_title: &str) -> Option<SingleInstanceGuard> {
+pub fn acquire_single_instance(
+    main_title: &str,
+    mini_title: &str,
+    background_startup: bool,
+) -> Option<SingleInstanceGuard> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
@@ -826,6 +857,10 @@ pub fn acquire_single_instance(main_title: &str, mini_title: &str) -> Option<Sin
             return None;
         };
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            if background_startup {
+                let _ = windows::Win32::Foundation::CloseHandle(handle);
+                return None;
+            }
             // If the mini bar is currently open, sending WM_CLOSE expands the main window cleanly
             // (matching Tokline: a second launch while mini is active expands instead of showing hidden main).
             let mini_w: Vec<u16> = mini_title.encode_utf16().chain(std::iter::once(0)).collect();

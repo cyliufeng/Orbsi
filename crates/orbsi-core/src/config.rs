@@ -98,6 +98,9 @@ pub struct AppSettings {
     /// Whether Orbsi checks 拾穗发布服务 automatically for newer releases.
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    /// Whether Orbsi registers a per-user Windows startup entry that launches silently to the tray.
+    #[serde(default)]
+    pub startup_silent: bool,
     #[serde(default)]
     pub active_profile_id: Option<String>,
     #[serde(default)]
@@ -121,6 +124,7 @@ impl Default for AppSettings {
             disclaimer_accepted: false,
             onboarding_done: false,
             auto_check_updates: true,
+            startup_silent: false,
             active_profile_id: None,
             selected_node: None,
         }
