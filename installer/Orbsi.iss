@@ -1,6 +1,6 @@
 ; Orbsi Windows Installer (Inno Setup 6, lzma2/ultra64 solid compression)
 ; Built via scripts/package-release.ps1:
-;   ISCC /DAppVersion=0.1.0 /DSourceDir=..\dist\Orbsi /DOutputDir=..\dist installer\Orbsi.iss
+;   ISCC /DAppVersion=0.1.1 /DSourceDir=..\dist\Orbsi /DOutputDir=..\dist installer\Orbsi.iss
 ;
 ; Upgrading installs over the existing folder using the same AppId while leaving
 ; %LOCALAPPDATA%\Orbsi user settings and subscriptions untouched.

@@ -175,7 +175,10 @@ impl ProxyEngine {
             return Err("订阅链接必须以 http:// 或 https:// 开头".to_string());
         }
         let client = reqwest::Client::builder()
-            .user_agent("clash-verge/v2.0.0 mihomo/1.19.34 Orbsi/0.1.0")
+            .user_agent(concat!(
+                "clash-verge/v2.0.0 mihomo/1.19.34 Orbsi/",
+                env!("CARGO_PKG_VERSION")
+            ))
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20))
             .build()
