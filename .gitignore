@@ -10,3 +10,7 @@
 *.log
 .DS_Store
 Thumbs.db
+/.idea/.gitignore
+/.idea/modules.xml
+/.idea/Orbsi.iml
+/.idea/vcs.xml

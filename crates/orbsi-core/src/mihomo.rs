@@ -360,15 +360,8 @@ impl ProxyEngine {
                 });
             }
         }
-        if let Err(err) = self.set_mode(settings.mode).await {
-            self.stop_tun().await;
-            let tail = read_log_tail(&launch_log_path, 8);
-            return Err(if tail.is_empty() {
-                err
-            } else {
-                format!("{err}\n内核日志: {tail}")
-            });
-        }
+        // `build_runtime_config` already writes the selected mode into the initial YAML, so
+        // there is no need to issue a second `/configs` request during startup.
         // Flush Windows resolver cache so pre-TUN DNS entries don't linger
         flush_windows_dns_cache();
 
