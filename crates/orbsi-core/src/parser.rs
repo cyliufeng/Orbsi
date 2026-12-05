@@ -289,6 +289,9 @@ fn build_tun_value(enable: bool, ipv6: bool) -> Value {
         "192.168.0.0/16",
         "169.254.0.0/16",
         "224.0.0.0/4",
+        // KDE Connect and similar LAN discovery protocols send limited broadcasts to
+        // 255.255.255.255, which must stay on the physical LAN instead of entering TUN.
+        "255.255.255.255/32",
     ];
     if ipv6 {
         excludes.extend(["fe80::/10", "fc00::/7"]);
@@ -1413,6 +1416,12 @@ rules:
         assert_eq!(parsed["mixed-port"].as_u64(), Some(0));
         assert_eq!(parsed["tun"]["enable"].as_bool(), Some(true));
         assert_eq!(parsed["tun"]["device"].as_str(), Some("Orbsi"));
+        let route_excludes = parsed["tun"]["route-exclude-address"]
+            .as_sequence()
+            .expect("TUN route exclusions");
+        assert!(route_excludes
+            .iter()
+            .any(|address| address.as_str() == Some("255.255.255.255/32")));
         assert_eq!(parsed["dns"]["enable"].as_bool(), Some(true));
         // DNS preserved from user YAML (8.8.8.8 still present, NOT overwritten with alidns)
         let ns = parsed["dns"]["nameserver"][0].as_str();
