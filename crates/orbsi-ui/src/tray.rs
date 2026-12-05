@@ -120,12 +120,18 @@ impl OrbsiTray {
         })
     }
 
-    pub fn update_state(&self, connected: bool, node_label: &str, mode: ProxyMode) {
-        let _ = self.tray.set_icon(Some(if connected {
+    pub fn update_state(
+        &self,
+        connected: bool,
+        node_label: &str,
+        mode: ProxyMode,
+    ) -> Result<(), String> {
+        self.tray.set_icon(Some(if connected {
             self.icon_on.clone()
         } else {
             self.icon_off.clone()
-        }));
+        }))
+        .map_err(|e| format!("Windows 未能更新 Orbsi 托盘图标: {e}"))?;
         self.toggle_item.set_text(if connected {
             "断开 TUN 连接"
         } else {
@@ -151,6 +157,9 @@ impl OrbsiTray {
         } else {
             format!("Orbsi · 未连接 ({})", mode.label_zh())
         };
-        let _ = self.tray.set_tooltip(Some(tip));
+        self.tray
+            .set_tooltip(Some(tip))
+            .map_err(|e| format!("Windows 未能更新 Orbsi 托盘提示: {e}"))?;
+        Ok(())
     }
 }

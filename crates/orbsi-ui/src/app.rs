@@ -199,6 +199,24 @@ pub enum Message {
         node_name: String,
         delay_ms: Option<u32>,
     },
+    AutoFailoverProbeDone {
+        gen_id: u64,
+        node_name: String,
+        delay_ms: Option<u32>,
+    },
+    AutoFailoverDone {
+        gen_id: u64,
+        failed_node: String,
+        next_node: String,
+        delays: Vec<(String, Option<u32>)>,
+        result: Result<(), String>,
+    },
+    AutoFailoverCandidatesDone {
+        gen_id: u64,
+        failed_node: String,
+        result: Result<(String, Vec<(String, Option<u32>)>), String>,
+    },
+    AutoFailoverTick,
     DisconnectDone,
 
     SelectMode(ProxyMode),
@@ -305,6 +323,8 @@ pub struct OrbsiApp {
     view_menu_t: f32,
     conn: ConnState,
     connect_gen: u64,
+    auto_failover_misses: u8,
+    auto_failover_in_flight: bool,
     conn_morph_t: f32,
     mode_pill_t: f32,
     mode_slider_cache: canvas::Cache,
@@ -418,7 +438,15 @@ impl OrbsiApp {
         );
 
         #[cfg(windows)]
-        let tray = OrbsiTray::create().ok();
+        let (tray, tray_error) = match OrbsiTray::create() {
+            Ok(tray) => (Some(tray), None),
+            Err(error) => {
+                window_win::show_fatal_error("Orbsi 托盘初始化失败", &error);
+                (None, Some(error))
+            }
+        };
+        #[cfg(not(windows))]
+        let tray_error: Option<String> = None;
 
         let mut history = VecDeque::with_capacity(28);
         for _ in 0..24 {
@@ -488,6 +516,8 @@ impl OrbsiApp {
                 ConnState::Disconnected
             },
             connect_gen: 0,
+            auto_failover_misses: 0,
+            auto_failover_in_flight: false,
             conn_morph_t: 0.0,
             mode_pill_t: init_mode_t,
             mode_slider_cache: canvas::Cache::new(),
@@ -500,7 +530,9 @@ impl OrbsiApp {
             testing_delays: false,
             importing_busy: false,
             helper_busy: false,
-            banner_msg: startup_banner,
+            banner_msg: tray_error
+                .map(|error| (true, error))
+                .or(startup_banner),
             url_draft: String::new(),
             node_query: String::new(),
             sort_by_delay: false,
@@ -555,7 +587,10 @@ impl OrbsiApp {
             tray,
             traffic_miss_count: 0,
         };
-        app.sync_tray();
+        if let Err(error) = app.sync_tray() {
+            #[cfg(windows)]
+            window_win::show_fatal_error("Orbsi 托盘图标注册失败", &error);
+        }
 
         let cleanup_task = if restore_connection {
             let raw_yaml = app.active_raw_yaml.clone().expect("checked above");
@@ -741,15 +776,16 @@ impl OrbsiApp {
         let _ = self.paths.save_settings(&self.settings);
     }
 
-    fn sync_tray(&self) {
+    fn sync_tray(&self) -> Result<(), String> {
         #[cfg(windows)]
         if let Some(tray) = &self.tray {
             let label = self
                 .active_node()
                 .map(|n| n.name.as_str())
                 .unwrap_or("未选节点");
-            tray.update_state(self.is_connected(), label, self.settings.mode);
+            return tray.update_state(self.is_connected(), label, self.settings.mode);
         }
+        Ok(())
     }
 
     fn clear_hero_caches(&self) {
@@ -1049,6 +1085,12 @@ impl OrbsiApp {
         // Live Mihomo /traffic polling while connected
         if self.is_connected() {
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::TrafficPollTick));
+            if self.settings.mode != ProxyMode::Direct {
+                subs.push(
+                    iced::time::every(Duration::from_secs(30))
+                        .map(|_| Message::AutoFailoverTick),
+                );
+            }
         } else if self.is_mini_active() {
             // In Mini speed strip while TUN is off, sample real Windows NIC throughput once per second
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::MiniSpeedPollTick));
@@ -1651,7 +1693,7 @@ impl OrbsiApp {
                         self.traffic_miss_count = 0;
                         self.anim_last_tick = Instant::now();
                         self.clear_hero_caches();
-                        self.sync_tray();
+                        let _ = self.sync_tray();
                         // Immediately probe the active node through the live controller (~250ms,
                         // zero extra processes) so the Hero card shows real latency OR immediately
                         // alerts the user if their chosen node is unresponsive!
@@ -1681,7 +1723,7 @@ impl OrbsiApp {
                         self.conn = ConnState::Error(err);
                         self.anim_last_tick = Instant::now();
                         self.clear_hero_caches();
-                        self.sync_tray();
+                        let _ = self.sync_tray();
                         Task::none()
                     }
                 }
@@ -1700,6 +1742,163 @@ impl OrbsiApp {
                 }
                 Task::none()
             }
+            Message::AutoFailoverTick => {
+                if !self.is_connected()
+                    || self.settings.mode == ProxyMode::Direct
+                    || self.auto_failover_in_flight
+                {
+                    return Task::none();
+                }
+                let Some(node_name) = self.settings.selected_node.clone() else {
+                    return Task::none();
+                };
+                self.auto_failover_in_flight = true;
+                let engine = self.engine.clone();
+                let gen_id = self.connect_gen;
+                Task::perform(
+                    async move {
+                        let delay_ms = engine.test_single_node_delay(&node_name).await;
+                        (node_name, delay_ms)
+                    },
+                    move |(node_name, delay_ms)| Message::AutoFailoverProbeDone {
+                        gen_id,
+                        node_name,
+                        delay_ms,
+                    },
+                )
+            }
+            Message::AutoFailoverProbeDone {
+                gen_id,
+                node_name,
+                delay_ms,
+            } => {
+                if gen_id != self.connect_gen {
+                    return Task::none();
+                }
+                self.auto_failover_in_flight = false;
+                if !self.is_connected()
+                    || self.settings.mode == ProxyMode::Direct
+                    || self.settings.selected_node.as_deref() != Some(node_name.as_str())
+                {
+                    return Task::none();
+                }
+                if let Some(node) = self.nodes.iter_mut().find(|n| n.name == node_name) {
+                    node.delay_ms = delay_ms;
+                    node.delay_failed = delay_ms.is_none();
+                }
+                if delay_ms.is_some() {
+                    self.auto_failover_misses = 0;
+                    return Task::none();
+                }
+                self.auto_failover_misses = self.auto_failover_misses.saturating_add(1);
+                if self.auto_failover_misses < 2 {
+                    return Task::none();
+                }
+                let Some(raw_yaml) = self.active_raw_yaml.clone() else {
+                    return Task::none();
+                };
+                self.auto_failover_in_flight = true;
+                let settings = self.settings.clone();
+                let nodes = self.nodes.clone();
+                let engine = self.engine.clone();
+                let failed_node = node_name.clone();
+                Task::perform(
+                    async move {
+                        let delays = engine.test_nodes_delay(&raw_yaml, &settings, &nodes).await?;
+                        let fastest = delays
+                            .iter()
+                            .filter(|(name, delay)| name != &node_name && delay.is_some())
+                            .min_by_key(|(_, delay)| delay.unwrap_or(u32::MAX))
+                            .map(|(name, _)| name.clone())
+                            .ok_or_else(|| "其他节点测速均超时，暂时无法自动切换".to_string())?;
+                        Ok((fastest, delays))
+                    },
+                    move |result| Message::AutoFailoverCandidatesDone {
+                        gen_id,
+                        failed_node,
+                        result,
+                    },
+                )
+            }
+            Message::AutoFailoverCandidatesDone {
+                gen_id,
+                failed_node,
+                result,
+            } => {
+                if gen_id != self.connect_gen {
+                    return Task::none();
+                }
+                if !self.is_connected()
+                    || self.settings.mode == ProxyMode::Direct
+                    || self.settings.selected_node.as_deref() != Some(failed_node.as_str())
+                {
+                    self.auto_failover_in_flight = false;
+                    return Task::none();
+                }
+                match result {
+                    Ok((next_node, delays)) => {
+                        let engine = self.engine.clone();
+                        let failed_node_for_msg = failed_node.clone();
+                        let next_node_for_msg = next_node.clone();
+                        Task::perform(
+                            async move { engine.select_node(&next_node).await },
+                            move |result| Message::AutoFailoverDone {
+                                gen_id,
+                                failed_node: failed_node_for_msg,
+                                next_node: next_node_for_msg,
+                                delays,
+                                result,
+                            },
+                        )
+                    }
+                    Err(error) => {
+                        self.auto_failover_in_flight = false;
+                        self.banner_msg = Some((true, error));
+                        Task::none()
+                    }
+                }
+            }
+            Message::AutoFailoverDone {
+                gen_id,
+                failed_node,
+                next_node,
+                delays,
+                result,
+            } => {
+                if gen_id != self.connect_gen {
+                    return Task::none();
+                }
+                self.auto_failover_in_flight = false;
+                if !self.is_connected()
+                    || self.settings.mode == ProxyMode::Direct
+                    || self.settings.selected_node.as_deref() != Some(failed_node.as_str())
+                {
+                    return Task::none();
+                }
+                match result {
+                    Ok(()) => {
+                        for (name, delay) in delays {
+                            if let Some(node) = self.nodes.iter_mut().find(|n| n.name == name) {
+                                node.delay_ms = delay;
+                                node.delay_failed = delay.is_none();
+                            }
+                        }
+                        self.settings.selected_node = Some(next_node.clone());
+                        self.auto_failover_misses = 0;
+                        self.save_settings_quiet();
+                        self.world_map_cache.clear();
+                        let _ = self.sync_tray();
+                        self.banner_msg = Some((
+                            false,
+                            format!("当前节点连续超时，已自动切换到「{next_node}」"),
+                        ));
+                    }
+                    Err(error) => {
+                        self.banner_msg = Some((true, error));
+                    }
+                }
+                Task::none()
+            }
             Message::DisconnectDone => {
                 self.helper_state = query_helper_state();
                 Task::none()
@@ -1713,7 +1912,7 @@ impl OrbsiApp {
                 self.anim_last_tick = Instant::now();
                 self.mode_slider_cache.clear();
                 self.save_settings_quiet();
-                self.sync_tray();
+                let _ = self.sync_tray();
                 if self.is_connected() {
                     let engine = self.engine.clone();
                     return Task::perform(
@@ -1760,9 +1959,10 @@ impl OrbsiApp {
             }
             Message::SelectNode(name) => {
                 self.settings.selected_node = Some(name.clone());
+                self.auto_failover_misses = 0;
                 self.save_settings_quiet();
                 self.world_map_cache.clear();
-                self.sync_tray();
+                let _ = self.sync_tray();
                 if self.is_connected() {
                     let engine = self.engine.clone();
                     let gen_id = self.connect_gen;
@@ -1965,7 +2165,7 @@ impl OrbsiApp {
                         self.save_settings_quiet();
                         self.pane = ActivePane::Nodes;
                         self.banner_msg = None;
-                        self.sync_tray();
+                        let _ = self.sync_tray();
                         if self.is_connected() {
                             return self.start_connect(raw);
                         }
@@ -2033,7 +2233,7 @@ impl OrbsiApp {
                             self.active_raw_yaml = raw;
                             self.nodes = nodes;
                             self.save_settings_quiet();
-                            self.sync_tray();
+                            let _ = self.sync_tray();
                             if self.is_connected() || self.is_connecting() {
                                 if let Some(next_raw) = self.active_raw_yaml.clone() {
                                     return self.start_connect(next_raw);
@@ -2640,7 +2840,7 @@ impl OrbsiApp {
                         }
                         self.anim_last_tick = Instant::now();
                         self.clear_hero_caches();
-                        self.sync_tray();
+                        let _ = self.sync_tray();
                         // Actively tear down any hung core/Wintun & flush Windows DNS cache!
                         let engine = self.engine.clone();
                         return Task::perform(
@@ -2717,6 +2917,8 @@ impl OrbsiApp {
 
     fn start_connect(&mut self, raw_yaml: String) -> Task<Message> {
         self.connect_gen = self.connect_gen.wrapping_add(1);
+        self.auto_failover_misses = 0;
+        self.auto_failover_in_flight = false;
         let gen_id = self.connect_gen;
         self.system_proxy_warning = detect_system_proxy_warning();
         self.conn = ConnState::Connecting;
@@ -2743,6 +2945,8 @@ impl OrbsiApp {
 
     fn start_disconnect(&mut self) -> Task<Message> {
         self.connect_gen = self.connect_gen.wrapping_add(1);
+        self.auto_failover_misses = 0;
+        self.auto_failover_in_flight = false;
         self.conn = ConnState::Disconnected;
         self.settings.connect_on_startup = false;
         self.save_settings_quiet();
@@ -2752,7 +2956,7 @@ impl OrbsiApp {
             *v = 0;
         }
         self.anim_last_tick = Instant::now();
-        self.sync_tray();
+        let _ = self.sync_tray();
         self.clear_hero_caches();
         let engine = self.engine.clone();
         Task::perform(
@@ -2816,7 +3020,7 @@ impl OrbsiApp {
         self.url_draft.clear();
         self.pane = ActivePane::Nodes;
         self.clear_hero_caches();
-        self.sync_tray();
+        let _ = self.sync_tray();
 
         // If TUN is already running, immediately reload Mihomo with the updated subscription so
         // new/updated nodes take effect seamlessly instead of throwing stale HTTP 404 errors.
